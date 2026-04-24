@@ -4,4 +4,8 @@ test/
 .DS_Store
 reports/graph.html
 reports/reports.zip
+reports/history.sqlite3
+reports/history.sqlite3-shm
+reports/history.sqlite3-wal
+reports/daily/
 autoupdate_version.sh

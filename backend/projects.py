@@ -3,11 +3,9 @@
 import logging
 
 import requests
-import urllib3
 
 from backend.param_validators import check_format_url, check_token
 
-urllib3.disable_warnings()
 logger = logging.getLogger(__name__)
 
 
@@ -31,8 +29,7 @@ def get_projects(url, token):
         logger.debug("Sending request to: {endpoint}")
 
         # get projects
-        res = requests.get(endpoint,
-            headers=headers, verify=False, timeout=1000)
+        res = requests.get(endpoint, headers=headers, timeout=60)
         logger.debug(f"Successfully fetched projects, status code: {res.status_code}")
         return res.text
     except requests.RequestException as e:

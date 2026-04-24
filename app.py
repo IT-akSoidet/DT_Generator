@@ -3,7 +3,9 @@
 import logging
 import os
 import secrets
+import shutil
 import zipfile
+from datetime import datetime, timezone
 
 from flask import (
     Flask,
@@ -18,6 +20,7 @@ from flask import (
 from flask_bootstrap import Bootstrap5
 
 from backend.dependency_graph import get_graph
+from backend.history_store import HistoryStore, Snapshot
 from backend.projects import get_projects
 from backend.reports import create_report
 from form import GetReportForm
@@ -45,8 +48,15 @@ def index():
 def clear_tmp_files():
     """ Remove old files in reports directory """
     logger.info("Clearing temporary files in 'reports/' directory")
+    skip_files = {
+        "draft.docx",
+        "draft.xlsx",
+        "history.sqlite3",
+        "history.sqlite3-shm",
+        "history.sqlite3-wal",
+    }
     for filename in os.listdir("reports/"):
-        if filename.split(".")[0] != "draft":
+        if filename not in skip_files:
             try:
                 os.remove(os.path.join("reports/", filename))
                 logger.debug(f"Removed file: {filename}")
@@ -62,6 +72,8 @@ def create_zip(with_graph=False):
         zipf = zipfile.ZipFile("reports.zip", "w", zipfile.ZIP_DEFLATED)
         for file in ["result.docx", "result.xlsx"]:
             zipf.write(file)
+        if os.path.exists("result.html"):
+            zipf.write("result.html")
         if with_graph:
             zipf.write("graph.html")
         zipf.close()
@@ -74,14 +86,91 @@ def create_zip(with_graph=False):
     finally:
         os.chdir("..")
 
+
+def _save_html_report(content: str) -> None:
+    """Persist generated HTML and optional export copy."""
+    report_path = os.path.join("reports", "result.html")
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+    export_dir = os.getenv("DTRG_HTML_EXPORT_DIR", "").strip()
+    if export_dir:
+        os.makedirs(export_dir, exist_ok=True)
+        today_name = datetime.now().strftime("report_%Y%m%d_%H%M%S.html")
+        shutil.copy2(report_path, os.path.join(export_dir, today_name))
+        shutil.copy2(report_path, os.path.join(export_dir, "latest.html"))
+
+
+def create_html_report(report_title: str, project_uuid: str, report_metrics: dict, components: dict) -> None:
+    """Render HTML report with trend data and write it to reports/result.html."""
+    store = HistoryStore()
+    trend = store.get_trend_deltas(project_uuid)
+    history_points = store.get_last_n(project_uuid, n=7)
+
+    trend_labels = [s.captured_at.strftime("%d.%m") for s in history_points]
+    trend_series = {
+        "critical": [],
+        "high": [],
+        "medium": [],
+        "low": [],
+        "unassigned": [],
+    }
+    for snap in history_points:
+        breakdown = snap.metrics.get("vulnerability_breakdown", {})
+        for key in trend_series:
+            trend_series[key].append(int(breakdown.get(key, 0)))
+
+    vuln_components = [v for v in components.values() if v.get("vulnerabilities")]
+    top_risky = sorted(
+        vuln_components,
+        key=lambda item: (int(item.get("severity_level", 0)), len(item.get("vulnerabilities", []))),
+        reverse=True,
+    )[:20]
+
+    html = render_template(
+        "report.html",
+        report_title=report_title,
+        generated_at=datetime.now().strftime("%d.%m.%Y %H:%M"),
+        metrics=report_metrics,
+        trend=trend,
+        trend_labels=trend_labels,
+        trend_series=trend_series,
+        top_risky=top_risky,
+    )
+    _save_html_report(html)
+
 @app.route("/reports/get_report", methods=["POST"])
 def get_report():
     """ API Endpoint /reports/get_report """
     logger.info("Received request to generate report")
     clear_tmp_files()
     data = request.form.to_dict(flat=False)
-    logger.debug(f"Form data received: {data}")
-    report, components = create_report(data)
+    if logger.isEnabledFor(logging.DEBUG):
+        sanitized = dict(data)
+        if "token" in sanitized:
+            sanitized["token"] = ["***"]
+        logger.debug("Form data received (sanitized): %s", sanitized)
+    report, components, report_metrics = create_report(data)
+    if isinstance(report, str):
+        # Store snapshot for trends (best-effort; report generation should still succeed)
+        project_uuid = ""
+        try:
+            project_uuid = data.get("project")[0].split("(")[1].split(")")[0]
+            store = HistoryStore()
+            store.insert_snapshot(
+                Snapshot(
+                    project_uuid=project_uuid,
+                    captured_at=datetime.now(timezone.utc),
+                    metrics=report_metrics,
+                )
+            )
+        except Exception as e:
+            logger.warning("Failed to store history snapshot: %s", e)
+        if project_uuid:
+            try:
+                create_html_report(report, project_uuid, report_metrics, components)
+            except Exception as e:
+                logger.warning("Failed to build HTML report: %s", e)
     with_graph = create_graph(components) if components else False
     if isinstance(report, str) and create_zip(with_graph):
         logger.info("Report generation successful. Sending ZIP file")
@@ -107,6 +196,23 @@ def get_all_projects():
         logger.error(f"Error fetching projects: {e}")
         flash(f"An internal error has occurred. {str(e)}", "danger")
         return jsonify(error_msg=f"An internal error has occurred. {str(e)}"), 400
+
+
+@app.route("/reports/latest/html", methods=["GET"])
+def get_latest_html_report():
+    """Return last generated HTML report for browser view."""
+    path = os.path.join("reports", "result.html")
+    if not os.path.exists(path):
+        return jsonify(error_msg="No HTML report generated yet"), 404
+    return send_file(path, mimetype="text/html")
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    """Basic health endpoint for monitoring."""
+    checks = {"reports_dir": os.path.isdir("reports")}
+    status_code = 200 if all(checks.values()) else 503
+    return jsonify(status="ok" if status_code == 200 else "degraded", checks=checks), status_code
 
 
 # GRAPH GROUP

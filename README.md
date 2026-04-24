@@ -1,6 +1,6 @@
 # dt-report-generator (dtrg) <img width="30" src="./static/icon.svg"/>
 ## Main information
-Tool for create reports from [Dependency Track](https://dependencytrack.org/) in Word (.docx) и Excel (.xlsx) formats.\
+Tool for create reports from [Dependency Track](https://dependencytrack.org/) in Word (.docx), Excel (.xlsx) and HTML (.html) formats.\
 More information about tool and how to use it can be found in the articles on habr [1](https://habr.com/ru/articles/860536/), [2](https://habr.com/ru/articles/900276/) (rus).
 ## Getting started
 ### Installation and start
@@ -53,6 +53,31 @@ All environment variables:
 * DTRG_PORT - dtrg port
 * DTRG_DEGUB - dtrg (Flask) debug mode
 * CVEPAAS_URL - [CVE-PaaS](https://github.com/denimoll/CVE-PaaS) address
+* DTRG_TRUSTED_HOSTS - comma-separated whitelist for DT hosts (SSRF guard)
+* DTRG_TLS_VERIFY - TLS cert verification (`true` by default)
+* DTRG_CA_BUNDLE - path to custom CA bundle for requests
+* DTRG_HISTORY_DB - path to SQLite history DB (default `reports/history.sqlite3`)
+* DTRG_HTML_EXPORT_DIR - optional directory where latest/generated HTML copy is exported
+
+### Security notes for corporate use
+* TLS verification is enabled by default.
+* Configure `DTRG_TRUSTED_HOSTS` in production.
+* Do not expose this service directly to internet. Put it behind reverse proxy with authentication.
+* Use least-privileged DT API key.
+
+### New report endpoints
+* `POST /reports/get_report` - build report package (`docx`, `xlsx`, `html`, optional dependency graph)
+* `GET /reports/latest/html` - return latest generated HTML report
+* `GET /health` - basic health endpoint for monitoring
+
+### Daily automation
+Use scripts from `ops/`:
+* Windows Task Scheduler: `powershell -ExecutionPolicy Bypass -File .\ops\run_daily_report.ps1`
+* Linux cron: `bash ./ops/run_daily_report.sh`
+
+Required env for scripts:
+* `DTRG_PROJECT_SELECTOR_VALUE` - project selector value in format `Name Version (uuid)`
+* If not running in service mode: `DTRG_URL`, `DTRG_TOKEN`
 ## Roadmap
 Planned functionality:
 - [x] *Project search*. Simplify the search for projects via the provided link and token.

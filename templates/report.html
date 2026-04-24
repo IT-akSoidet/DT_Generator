@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ report_title }}</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 24px; color: #1f2937; }
+        h1, h2 { margin-bottom: 8px; }
+        .muted { color: #6b7280; margin-top: 0; }
+        .cards { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0 24px 0; }
+        .card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; min-width: 180px; }
+        .value { font-size: 1.4rem; font-weight: bold; }
+        table { border-collapse: collapse; width: 100%; margin-top: 8px; margin-bottom: 24px; }
+        th, td { border: 1px solid #e5e7eb; padding: 8px; text-align: left; vertical-align: top; }
+        th { background: #f3f4f6; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+        .delta-pos { color: #b91c1c; font-weight: bold; }
+        .delta-neg { color: #047857; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <h1>{{ report_title }}</h1>
+    <p class="muted">Generated: {{ generated_at }}</p>
+
+    <div class="cards">
+        <div class="card">
+            <div>Total vulnerabilities</div>
+            <div class="value">{{ metrics.totals.vulnerabilities }}</div>
+        </div>
+        <div class="card">
+            <div>Total components</div>
+            <div class="value">{{ metrics.totals.components }}</div>
+        </div>
+        <div class="card">
+            <div>Vulnerable components</div>
+            <div class="value">{{ metrics.totals.vulnerable_components }}</div>
+        </div>
+        <div class="card">
+            <div>Fixable vulnerable components</div>
+            <div class="value">{{ metrics.totals.fixable_vulnerable_components }}</div>
+        </div>
+        <div class="card">
+            <div>SLA violations</div>
+            <div class="value">{{ metrics.totals.sla_violations }}</div>
+        </div>
+        <div class="card">
+            <div>BOM age (days)</div>
+            <div class="value">{{ metrics.bom.age_days if metrics.bom.age_days is not none else "n/a" }}</div>
+        </div>
+    </div>
+
+    <div class="grid">
+        <div>
+            <h2>Severity breakdown (issues)</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Severity</th>
+                        <th>Count</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for s in metrics.severity_buckets %}
+                    <tr>
+                        <td>{{ s }}</td>
+                        <td>{{ metrics.vulnerability_breakdown.get(s, 0) }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <div>
+            <h2>Direct vs transitive vulnerable components</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Severity</th>
+                        <th>Direct</th>
+                        <th>Transitive</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for s in metrics.severity_buckets %}
+                    <tr>
+                        <td>{{ s }}</td>
+                        <td>{{ metrics.direct_breakdown.get(s, 0) }}</td>
+                        <td>{{ metrics.transitive_breakdown.get(s, 0) }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <h2>Trend by day (last snapshots)</h2>
+    <canvas id="trendChart" height="100"></canvas>
+
+    <h2>Day-to-day deltas</h2>
+    {% if trend.has_trend %}
+    <table>
+        <thead>
+            <tr>
+                <th>Severity</th>
+                <th>Vulnerabilities delta</th>
+                <th>Vulnerable components delta</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for s in metrics.severity_buckets %}
+            {% set dv = trend.vulnerabilities_by_severity_delta.get(s, 0) %}
+            {% set dc = trend.vulnerable_components_by_severity_delta.get(s, 0) %}
+            <tr>
+                <td>{{ s }}</td>
+                <td class="{{ 'delta-pos' if dv > 0 else 'delta-neg' if dv < 0 else '' }}">{{ dv }}</td>
+                <td class="{{ 'delta-pos' if dc > 0 else 'delta-neg' if dc < 0 else '' }}">{{ dc }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p>Not enough history yet. Generate at least two snapshots.</p>
+    {% endif %}
+
+    <h2>SLA violations by severity</h2>
+    <table>
+        <thead>
+            <tr>
+                <th>Severity</th>
+                <th>Threshold (days)</th>
+                <th>Violations</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for s in metrics.severity_buckets %}
+            <tr>
+                <td>{{ s }}</td>
+                <td>{{ metrics.sla.thresholds_days.get(s, "n/a") }}</td>
+                <td>{{ metrics.sla.violations_by_severity.get(s, 0) }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    <h2>Top risky components</h2>
+    <table>
+        <thead>
+            <tr>
+                <th>Component</th>
+                <th>Version</th>
+                <th>Severity</th>
+                <th>Vulnerabilities</th>
+                <th>Dependency type</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for item in top_risky %}
+            <tr>
+                <td>{{ item.name }}</td>
+                <td>{{ item.version }}</td>
+                <td>{{ item.severity }}</td>
+                <td>{{ item.vulnerabilities|length }}</td>
+                <td>{{ "direct" if item.is_direct_dependency else "transitive" }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    <script>
+        const labels = {{ trend_labels|tojson }};
+        const series = {{ trend_series|tojson }};
+
+        const data = {
+            labels: labels,
+            datasets: [
+                { label: "critical", data: series.critical, borderColor: "#b91c1c", fill: false },
+                { label: "high", data: series.high, borderColor: "#ef4444", fill: false },
+                { label: "medium", data: series.medium, borderColor: "#f59e0b", fill: false },
+                { label: "low", data: series.low, borderColor: "#3b82f6", fill: false },
+                { label: "unassigned", data: series.unassigned, borderColor: "#6b7280", fill: false }
+            ]
+        };
+
+        new Chart(document.getElementById("trendChart"), {
+            type: "line",
+            data: data,
+            options: {
+                responsive: true,
+                plugins: { legend: { position: "bottom" } },
+                scales: { y: { beginAtZero: true } }
+            }
+        });
+    </script>
+</body>
+</html>

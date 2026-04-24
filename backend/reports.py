@@ -6,14 +6,13 @@ import os
 from datetime import datetime
 
 import requests
-import urllib3
 from docxtpl import DocxTemplate, RichText
 from openpyxl import load_workbook
 from openpyxl.styles import Alignment
 
 from backend.param_validators import check_format_url, check_project, check_token
+from backend.metrics_calc import calc_metrics
 
-urllib3.disable_warnings()
 logger = logging.getLogger(__name__)
 
 
@@ -41,6 +40,7 @@ def create_report(config):
     excel = load_workbook("reports/draft.xlsx") # excel document
     project_info = {} # common info about project
     components = {} # dict of components
+    report_metrics = {}
 
     try:
         # read config and validate parameters
@@ -60,46 +60,51 @@ def create_report(config):
 
        # get common info about project
         logger.info("Fetching project metadata")
-        res = requests.get(url+"project/"+project, headers=headers, verify=False, timeout=1000)
-        text = json.loads(res.text)
+        res = requests.get(url + "project/" + project, headers=headers, timeout=60)
+        project_meta = json.loads(res.text)
         project_name = RichText()
-        project_name_str = text.get("name")
+        project_name_str = project_meta.get("name")
         project_name.add(project_name_str,
             url_id=doc.build_url_id(url.split("api/v1/")[0]+"projects/"+project))
+        last_bom_import_ms = int(project_meta.get("lastBomImport") or 0)
         project_info.update({
             "name": project_name,
-            "version": text.get("version") or "no version",
-            "lastBomImport": datetime.fromtimestamp(int(text.get("lastBomImport") or
-                                                    0)/1000).strftime("%d.%m.%Y %H:%M"),
+            "version": project_meta.get("version") or "no version",
+            "lastBomImport": datetime.fromtimestamp(last_bom_import_ms/1000).strftime("%d.%m.%Y %H:%M"),
             "date": datetime.now().strftime("%d.%m.%Y %H:%M"),
-            "componentsCount": text.get("metrics").get("components"),
-            "vulnsCount": text.get("metrics").get("vulnerabilities"),
-            "vulnComponentsCount": text.get("metrics").get("vulnerableComponents")
+            "componentsCount": project_meta.get("metrics").get("components"),
+            "vulnsCount": project_meta.get("metrics").get("vulnerabilities"),
+            "vulnComponentsCount": project_meta.get("metrics").get("vulnerableComponents")
         })
         logger.debug(f"Project info retrieved: {project_info}")
-        if text.get("directDependencies"):
+        if project_meta.get("directDependencies"):
             direct_dependencies = list(x.get("uuid")
-                                    for x in json.loads(text.get("directDependencies")))
+                                    for x in json.loads(project_meta.get("directDependencies")))
         else:
             direct_dependencies = []
 
         # get sbom with info about vulnerabilities and dependencies of dependencies
         logger.info("Fetching SBOM with vulnerabilities")
-        res = requests.get(url+"bom/cyclonedx/project/"+project
-                           +"?format=json&variant=withVulnerabilities&download=true",
-                           headers=headers, verify=False, timeout=10000)
-        text = json.loads(res.text)
-        vulnerabilities = text.get("vulnerabilities") or []
+        res = requests.get(
+            url + "bom/cyclonedx/project/" + project
+            + "?format=json&variant=withVulnerabilities&download=true",
+            headers=headers,
+            timeout=120,
+        )
+        sbom = json.loads(res.text)
+        vulnerabilities = sbom.get("vulnerabilities") or []
         deps_deps = {}
-        for deps in text.get("dependencies"):
+        for deps in sbom.get("dependencies"):
             deps_deps.update({
                 deps.get("ref"):deps.get("dependsOn")
             })
 
         # get components
-        res = requests.get(url+"component/project/"+project+
-            "?searchText=&pageSize=99999&pageNumber=1",
-            headers=headers, verify=False, timeout=10000)
+        res = requests.get(
+            url + "component/project/" + project + "?searchText=&pageSize=99999&pageNumber=1",
+            headers=headers,
+            timeout=120,
+        )
         for component in json.loads(res.text):
             try:
                 last_version = component.get("repositoryMeta").get("latestVersion")
@@ -142,8 +147,16 @@ def create_report(config):
                     cve_id = ""
                 severity_level, severity = get_severity(list(x.get("severity")
                                                              for x in vuln.get("ratings")))
-                cve_paas = json.loads(requests.get(os.getenv("CVEPAAS_URL")+"/get_info/"+cve_id,
-                  verify=False, timeout=100).text) if os.getenv("CVEPAAS_URL") and cve_id else {}
+                cve_paas = (
+                    json.loads(
+                        requests.get(
+                            os.getenv("CVEPAAS_URL") + "/get_info/" + cve_id,
+                            timeout=30,
+                        ).text
+                    )
+                    if os.getenv("CVEPAAS_URL") and cve_id
+                    else {}
+                )
                 add_info = []
                 if cve_paas.get("Priority") and cve_paas.get("Priority").lower() == "critical":
                     links = cve_paas["Details"]["Links"]
@@ -181,6 +194,18 @@ def create_report(config):
                                       key=lambda item: item[1]["severity_level"],
                                       reverse=True))).values())
         logger.info(f"{len(vuln_components)} vulnerable components found")
+
+        # compute corporate metrics snapshot (for trends + HTML)
+        now = datetime.now()
+        report_metrics = calc_metrics(
+            project_uuid=project,
+            project_name=project_name_str or "",
+            project_version=str(project_info.get("version") or ""),
+            last_bom_import_ms=last_bom_import_ms or None,
+            components=components,
+            vulnerabilities=vulnerabilities,
+            now=now,
+        ).ui_metrics
 
         # render and save result in word report
         logger.info("Generating Word report")
@@ -236,7 +261,7 @@ def create_report(config):
 
         # return
         return f"""{config.get('project')[0].split(' ')[0]} {project_info.get('version')} \
-        ({datetime.now().strftime('%d.%m.%Y')})""", components
+        ({datetime.now().strftime('%d.%m.%Y')})""", components, report_metrics
     except (ValueError, ConnectionError) as e:
         logger.error(f"Error while generating report: {e}")
-        return e, []
+        return e, [], {}
